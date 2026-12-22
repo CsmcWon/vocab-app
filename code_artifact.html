@@ -1060,13 +1060,41 @@
                 return saved ? JSON.parse(saved) : {};
             }
 
+            // 日付キー生成（ローカルタイムゾーン基準で "YYYY-MM-DD" を返す）
+            getLocalDateKey(date = new Date()) {
+                const y = date.getFullYear();
+                const m = String(date.getMonth() + 1).padStart(2, '0');
+                const d = String(date.getDate()).padStart(2, '0');
+                return `${y}-${m}-${d}`;
+            }
+
+            // 【変更】ensureUserRecord に dailyWordCounts の初期化を追加
             ensureUserRecord(data, username) {
                 if (!data[username]) {
-                    data[username] = { history: [], totalAnswered: 0, totalCorrect: 0, setScores: {}, masteredSets: [], masteredWords: [] };
+                    data[username] = {
+                        history: [],
+                        totalAnswered: 0,
+                        totalCorrect: 0,
+                        setScores: {},
+                        masteredSets: [],
+                        masteredWords: [],
+                        dailyWordCounts: {} // 追加
+                    };
                 }
                 if (!data[username].setScores) data[username].setScores = {};
                 if (!data[username].masteredSets) data[username].masteredSets = [];
                 if (!data[username].masteredWords) data[username].masteredWords = [];
+                if (!data[username].dailyWordCounts) data[username].dailyWordCounts = {}; // 追加
+            }
+
+            // 【追加】指定日（デフォルトは今日）に単語数を加算して localStorage に保存
+            addDailyWordCount(username, count = 10, dateKey = this.getLocalDateKey()) {
+                if (!username || !Number.isFinite(count) || count <= 0) return;
+                const data = this.getUsersData();
+                this.ensureUserRecord(data, username);
+                const current = data[username].dailyWordCounts[dateKey] || 0;
+                data[username].dailyWordCounts[dateKey] = current + count;
+                localStorage.setItem('vocab_users_data', JSON.stringify(data));
             }
 
             saveUserData(username, stats) {
@@ -1221,30 +1249,23 @@
                 const fs = this.flashcardState;
                 const currentWord = fs.words[fs.currentIndex];
                 if (!currentWord) return;
-
                 this.setWordMastered(currentWord.id, isMastered);
-
-                // セット内の全単語が「覚えた」状態になったかチェックして自動セットマーク
-                if (isMastered && /^[ABC]-\d+$/.test(fs.setName)) {
-                    const allMastered = fs.words.every(w => this.isWordMastered(w.id));
-                    if (allMastered) {
-                        const userData = this.getCurrentUserData();
-                        if (!userData.masteredSets.includes(fs.setName)) {
-                            this.toggleMasteredSet(fs.setName);
-                        }
-                    }
-                }
-
                 if (fs.currentIndex + 1 < fs.words.length) {
                     fs.currentIndex++;
                     fs.isFlipped = false;
                     this.render();
-                    // this.speak(fs.words[fs.currentIndex].en);
                 } else {
+                    // 1セット完了で10単語加算（10枚未満のセットのみ実数）
+                    const totalCards = fs.words.length;
+                    const completedWords = totalCards > 0 && totalCards < 10 ? totalCards : 10;
+                    this.addDailyWordCount(this.currentUser, completedWords);
+
                     this.currentView = 'flashcard-result';
                     this.render();
                 }
             }
+
+            
 
             prevFlashcard() {
                 const fs = this.flashcardState;
@@ -1254,6 +1275,61 @@
                     this.render();
                     // this.speak(fs.words[fs.currentIndex].en);
                 }
+            }
+
+            // 【追加】直近7日分の学習単語数棒グラフHTMLを返す（divの高さで描画）
+            renderDailyWordChart(username = this.currentUser) {
+                const usersData = this.getUsersData();
+                const userRecord = usersData[username] || {};
+                const counts = userRecord.dailyWordCounts || {};
+                const todayKey = this.getLocalDateKey();
+
+                // 直近7日分（6日前〜今日）の配列を作成
+                const days = [];
+                for (let i = 6; i >= 0; i--) {
+                    const d = new Date();
+                    d.setDate(d.getDate() - i);
+                    const key = this.getLocalDateKey(d);
+                    const label = `${d.getMonth() + 1}/${d.getDate()}`;
+                    days.push({
+                        key,
+                        label,
+                        value: counts[key] || 0,
+                        isToday: key === todayKey
+                    });
+                }
+
+                const maxVal = Math.max(...days.map(d => d.value), 10); // 0除算防止＆最低スケール10
+                const weekTotal = days.reduce((sum, d) => sum + d.value, 0);
+
+                const barsHtml = days.map(day => {
+                    // 棒の高さ比率（最大96px想定、値ありで最低6px確保）
+                    const heightPx = day.value === 0 ? 2 : Math.max(6, Math.round((day.value / maxVal) * 96));
+                    const barColor = day.isToday ? 'bg-indigo-600' : 'bg-slate-300';
+                    const labelColor = day.isToday ? 'text-indigo-600 font-bold' : 'text-slate-500';
+
+                    return `
+                        <div class="flex flex-col items-center flex-1 min-w-0">
+                            <span class="text-[11px] mb-1 tabular-nums ${labelColor}">${day.value}</span>
+                            <div class="w-full flex items-end justify-center h-24">
+                                <div class="w-6 max-w-full rounded-t ${barColor} transition-all duration-300" style="height: ${heightPx}px;" title="${day.label}: ${day.value}語"></div>
+                            </div>
+                            <span class="text-[11px] mt-1.5 truncate ${labelColor}">${day.isToday ? '今日' : day.label}</span>
+                        </div>
+                    `;
+                }).join('');
+
+                return `
+                    <section class="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                        <div class="flex items-center justify-between mb-3">
+                            <h2 class="text-sm font-semibold text-slate-800">直近7日間の学習単語数</h2>
+                            <span class="text-xs text-slate-500 tabular-nums">合計 <strong class="text-slate-800">${weekTotal}</strong> 語</span>
+                        </div>
+                        <div class="flex items-end gap-2">
+                            ${barsHtml}
+                        </div>
+                    </section>
+                `;
             }
 
             // フラッシュカード画面内から「要復習（未習得）単語のみ」モードへ切り替え
@@ -1445,12 +1521,12 @@
                 }
             }
 
+            // 【変更】saveCurrentQuizResult：クイズ終了時に加算
             saveCurrentQuizResult() {
                 const qs = this.quizState;
                 const total = qs.questions.length;
                 const correct = qs.correctCount;
                 const accuracy = Math.round((correct / total) * 100);
-                
                 const stats = {
                     setName: this.currentSetInfo ? this.currentSetInfo.setName : 'ランダム',
                     date: new Date().toLocaleDateString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
@@ -1458,8 +1534,11 @@
                     correct: correct,
                     accuracy: accuracy
                 };
-
                 this.saveUserData(this.currentUser, stats);
+
+                // 1セット完了で10単語加算（10問未満のセットのみ実数）
+                const completedWords = total > 0 && total < 10 ? total : 10;
+                this.addDailyWordCount(this.currentUser, completedWords);
             }
 
             importCSV() {
@@ -1578,6 +1657,9 @@
                                 </div>
                             </div>
                         </div>
+
+                        <!-- 追加：直近7日分の棒グラフ -->
+                        ${this.renderDailyWordChart(this.currentUser)}
 
                         <!-- Unmastered (要復習) Words Challenge Section -->
                         <div class="bg-gradient-to-r from-amber-50 to-orange-50 border border-amber-200 rounded-2xl p-3.5 shadow-sm space-y-2.5">
